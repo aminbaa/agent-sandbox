@@ -758,7 +758,9 @@ func (r *SandboxReconciler) computeReadyCondition(sandbox *sandboxv1beta1.Sandbo
 			return readyCondition
 		}
 		readyCondition.Reason = sandboxv1beta1.SandboxReasonReconcilerError
-		if isForbiddenError(err) {
+		// A namespace being deleted refuses creates with Forbidden too; that is
+		// teardown, not a refusal of the Sandbox.
+		if isForbiddenError(err) && !isNamespaceTerminatingError(err) {
 			readyCondition.Reason = sandboxv1beta1.SandboxReasonForbidden
 		}
 		readyCondition.Message = "Error seen: " + err.Error()

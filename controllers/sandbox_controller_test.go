@@ -911,6 +911,121 @@ func TestReconcileInvalidServiceNameSurfacesConditionWithoutRequeue(t *testing.T
 	require.Empty(t, updated.Status.Service, "a rejected Service create must not be reflected in status.Service")
 }
 
+// webhookDenial mirrors k8s.io/apiserver's webhook ToStatusErr: the webhook's
+// own Status, with its code raised to at least 400 and the message prefixed.
+func webhookDenial(code int32, reason metav1.StatusReason) error {
+	if code < 400 {
+		code = 400
+	}
+	return &k8serrors.StatusError{ErrStatus: metav1.Status{
+		Status:  metav1.StatusFailure,
+		Code:    code,
+		Reason:  reason,
+		Message: `admission webhook "policy.example.com" denied the request: no`,
+	}}
+}
+
+// TestReconcilePodCreateRefusalReason drives Reconcile with the Pod create
+// failing the ways the API server fails it: refusals read Ready=False/Forbidden,
+// transient errors stay ReconcilerError, both are requeued, and the reason
+// clears once the create succeeds.
+func TestReconcilePodCreateRefusalReason(t *testing.T) {
+	pods := corev1.Resource("pods")
+	testCases := []struct {
+		name       string
+		err        error
+		wantReason string
+	}{
+		{name: "quota", err: k8serrors.NewForbidden(pods, "sb", errors.New("exceeded quota: q, requested: pods=1, used: pods=1, limited: pods=1")), wantReason: sandboxv1beta1.SandboxReasonForbidden},
+		{name: "pod security", err: k8serrors.NewForbidden(pods, "sb", errors.New(`violates PodSecurity "restricted:latest"`)), wantReason: sandboxv1beta1.SandboxReasonForbidden},
+		{name: "authorizer", err: k8serrors.NewForbidden(pods, "", errors.New(`User "u" cannot create resource "pods"`)), wantReason: sandboxv1beta1.SandboxReasonForbidden},
+		{name: "webhook denied with 403 Forbidden", err: webhookDenial(403, metav1.StatusReasonForbidden), wantReason: sandboxv1beta1.SandboxReasonForbidden},
+		{name: "webhook denied with 403 and no reason", err: webhookDenial(403, ""), wantReason: sandboxv1beta1.SandboxReasonForbidden},
+		{name: "webhook call failed", err: k8serrors.NewInternalError(errors.New(`failed calling webhook "policy.example.com": context deadline exceeded`)), wantReason: sandboxv1beta1.SandboxReasonReconcilerError},
+		{name: "conflict", err: k8serrors.NewConflict(pods, "sb", errors.New("modified")), wantReason: sandboxv1beta1.SandboxReasonReconcilerError},
+		{name: "server timeout", err: k8serrors.NewServerTimeout(pods, "create", 1), wantReason: sandboxv1beta1.SandboxReasonReconcilerError},
+		{name: "too many requests", err: k8serrors.NewTooManyRequests("slow down", 1), wantReason: sandboxv1beta1.SandboxReasonReconcilerError},
+		{name: "service unavailable", err: k8serrors.NewServiceUnavailable("shutting down"), wantReason: sandboxv1beta1.SandboxReasonReconcilerError},
+		{name: "network error", err: errors.New("dial tcp 10.0.0.1:443: connect: connection refused"), wantReason: sandboxv1beta1.SandboxReasonReconcilerError},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			sandbox := &sandboxv1beta1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{Name: "sb", Namespace: "default", UID: "sb-uid", Generation: 1},
+				Spec: sandboxv1beta1.SandboxSpec{
+					SandboxBlueprint: sandboxv1beta1.SandboxBlueprint{
+						PodTemplate: sandboxv1beta1.PodTemplate{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main"}}}},
+					},
+					OperatingMode: sandboxv1beta1.SandboxOperatingModeRunning,
+				},
+			}
+			refuse := true
+			fc := interceptor.NewClient(newFakeClient(sandbox), interceptor.Funcs{
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if _, ok := obj.(*corev1.Pod); ok && refuse {
+						return tc.err
+					}
+					return c.Create(ctx, obj, opts...)
+				},
+			})
+			r := &SandboxReconciler{Client: fc, Scheme: Scheme, Tracer: asmetrics.NewNoOp()}
+			req := ctrl.Request{NamespacedName: types.NamespacedName{Name: sandbox.Name, Namespace: sandbox.Namespace}}
+			readyReason := func() string {
+				got := &sandboxv1beta1.Sandbox{}
+				require.NoError(t, fc.Get(t.Context(), req.NamespacedName, got))
+				ready := meta.FindStatusCondition(got.Status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
+				require.NotNil(t, ready)
+				return ready.Reason
+			}
+
+			_, err := r.Reconcile(t.Context(), req)
+			require.Error(t, err, "the error must be returned so the create is retried")
+			require.Equal(t, tc.wantReason, readyReason())
+
+			refuse = false
+			_, err = r.Reconcile(t.Context(), req)
+			require.NoError(t, err)
+			require.NoError(t, fc.Get(t.Context(), req.NamespacedName, &corev1.Pod{}))
+			require.Equal(t, sandboxv1beta1.SandboxReasonDependenciesNotReady, readyReason())
+		})
+	}
+}
+
+// A Pod create refused because the namespace is terminating is namespace
+// teardown, not a refusal of the Sandbox: it keeps the quiet requeue and does
+// not read as Forbidden.
+func TestReconcileNamespaceTerminatingIsNotForbidden(t *testing.T) {
+	sandbox := &sandboxv1beta1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "sb", Namespace: "default", UID: "sb-uid", Generation: 1},
+		Spec: sandboxv1beta1.SandboxSpec{
+			SandboxBlueprint: sandboxv1beta1.SandboxBlueprint{
+				PodTemplate: sandboxv1beta1.PodTemplate{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main"}}}},
+			},
+			OperatingMode: sandboxv1beta1.SandboxOperatingModeRunning,
+		},
+	}
+	fc := interceptor.NewClient(newFakeClient(sandbox), interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if _, ok := obj.(*corev1.Pod); ok {
+				return newNamespaceTerminatingError("default")
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+	})
+	r := &SandboxReconciler{Client: fc, Scheme: Scheme, Tracer: asmetrics.NewNoOp()}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: sandbox.Name, Namespace: sandbox.Namespace}}
+
+	res, err := r.Reconcile(t.Context(), req)
+	require.NoError(t, err)
+	require.Equal(t, namespaceTerminatingRequeue, res.RequeueAfter)
+	got := &sandboxv1beta1.Sandbox{}
+	require.NoError(t, fc.Get(t.Context(), req.NamespacedName, got))
+	ready := meta.FindStatusCondition(got.Status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
+	require.NotNil(t, ready)
+	require.Equal(t, sandboxv1beta1.SandboxReasonReconcilerError, ready.Reason)
+}
+
 func TestResolvePodName(t *testing.T) {
 	testCases := []struct {
 		name        string
